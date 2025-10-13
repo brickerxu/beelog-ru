@@ -1,10 +1,11 @@
+use crate::config::ServerInfo;
+use crate::russh_bridge::*;
+use anyhow::Error;
+use indicatif::{ProgressBar, ProgressStyle};
 use std::collections::HashMap;
 use std::process::exit;
-use std::sync::{Arc, Mutex};
-use indicatif::{ProgressBar, ProgressStyle};
-use crate::config::ServerInfo;
-use crate::ssh_bridge::*;
-
+use std::sync::Arc;
+use tokio::sync::Mutex;
 
 const JUMP_SERVER_MARK : &str = "Opt>";
 
@@ -26,18 +27,10 @@ impl Helper {
         let mut handles = Vec::new();
         for node in nodes {
             let server_info_clone = server_info.clone();
-            let pb = pb.clone();
-            let handle = tokio::task::spawn_blocking(move || {
-                let mut result = SshBridge::create_bridge(server_info_clone, JUMP_SERVER_MARK);
-                if let Ok(ref mut ssh_bridge) = result {
-                    let _ = ssh_bridge.exec(node.as_str(), vec![node.clone()]);
-                }
-                pb.inc(1);
-                (node, result)
-            });
+            let handle = Self::handle_connect(server_info_clone, node, pb.clone());
             handles.push(handle);
         }
-        let results = futures::future::try_join_all(handles).await.unwrap();
+        let results = futures::future::join_all(handles).await;
         let mut jump_server_bridges = Vec::new();
         let mut errors = HashMap::new();
         for (node, result) in results {
@@ -48,7 +41,7 @@ impl Helper {
                         node,
                     };
                     jump_server_bridges.push(jump_server);
-                }
+                },
                 Err(e) => {
                     errors.insert(node, e);
                 }
@@ -73,17 +66,12 @@ impl Helper {
     pub async fn exec(&mut self, command: &str) {
         let mut tasks = Vec::new();
         for jsb in &self.jump_server_bridges {
-            let ssh_bridge = Arc::clone(&jsb.ssh_bridge);
             let node = jsb.node.clone();
-            let command = command.to_string();
-            let task = tokio::task::spawn_blocking(move || {
-                let mut bridge = ssh_bridge.lock().unwrap();
-                (node.clone(), bridge.exec(&command, vec![node]))
-            });
+            let task = Self::handle_exec(&jsb.ssh_bridge, node, command);
             tasks.push(task);
         }
 
-        let results = futures::future::try_join_all(tasks).await.unwrap();
+        let results = futures::future::join_all(tasks).await;
 
         for (node, result) in results {
             match result {
@@ -106,20 +94,19 @@ impl Helper {
         for jsb in &self.jump_server_bridges {
             let pb = pb.clone();
             let node = jsb.node.clone();
-            let ssh_bridge = Arc::clone(&jsb.ssh_bridge);
-            let handle = tokio::task::spawn_blocking(move || {
-                let mut bridge = ssh_bridge.lock().unwrap();
-                pb.inc(1);
-                let res = bridge.close();
-                (node.clone(), if res.is_ok() {"success".to_string()} else {res.err().unwrap().to_string()})
-            });
+            let handle = Self::handle_close(&jsb.ssh_bridge, node, pb);
             handles.push(handle);
         }
-        let results = futures::future::try_join_all(handles).await.unwrap();
+        let results = futures::future::join_all(handles).await;
 
         for (node, result) in results {
-            if result != "success" {
-                println!("{} > 关闭失败 ", node);
+            match result {
+                Ok(_) => {
+
+                },
+                Err(_) => {
+                    println!("{} > 关闭失败 ", node);
+                }
             }
         }
 
@@ -136,5 +123,59 @@ impl Helper {
             pb.set_prefix(prefix);
         }
         pb
+    }
+
+    async fn handle_connect(
+        server_info: ServerInfo,
+        node: String,
+        progress_bar: Arc<ProgressBar>
+    ) -> (String, Result<SshBridge, Error>) {
+        match SshBridge::create_bridge(server_info, JUMP_SERVER_MARK).await {
+            Ok(mut ssh_bridge) => {
+                if let Err(e) = ssh_bridge.exec(&node, vec![node.clone()]).await {
+                    progress_bar.inc(1);
+                    return (node, Err(e));
+                }
+                progress_bar.inc(1);
+                (node, Ok(ssh_bridge))
+            }
+            Err(e) => (node, Err(e)),
+        }
+    }
+
+    async fn handle_exec(
+        ssh_bridge: &Arc<Mutex<SshBridge>>,
+        node: String,
+        command: &str
+    ) -> (String, Result<String, Error>) {
+        let ssh_bridge_arc = Arc::clone(ssh_bridge);
+        let mut bridge = ssh_bridge_arc.lock().await;
+        match bridge.exec(command, vec![node.clone()]).await {
+            Ok(output) => {
+                (node, Ok(output))
+            },
+            Err(e) => {
+                (node, Err(e))
+            }
+        }
+    }
+
+    async fn handle_close(
+        ssh_bridge: &Arc<Mutex<SshBridge>>,
+        node: String,
+        progress_bar: Arc<ProgressBar>
+    ) -> (String, Result<(), Error>) {
+        let ssh_bridge_arc = Arc::clone(ssh_bridge);
+        let mut bridge = ssh_bridge_arc.lock().await;
+        match bridge.close().await {
+            Ok(()) => {
+                progress_bar.inc(1);
+                (node, Ok(()))
+            },
+            Err(e) => {
+                progress_bar.inc(1);
+                (node, Err(e))
+            }
+        }
     }
 }
